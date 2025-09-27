@@ -14,7 +14,7 @@ import dataclasses
 import json
 import statistics
 import time
-from typing import Callable, Dict, Iterable, List
+from typing import Callable, Dict, Iterable, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -56,6 +56,8 @@ class BenchmarkResult:
     latency_ms: float
     throughput: float
     iters: int
+    max_memory_allocated_mb: float
+    max_memory_reserved_mb: float
 
 
 PrecisionRegistry = Dict[str, PrecisionConfig]
@@ -224,6 +226,19 @@ def _synchronize_cuda():
         torch.cuda.synchronize()
 
 
+def _reset_peak_memory(device: torch.device):
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _peak_memory_in_mb(device: torch.device) -> Tuple[float, float]:
+    if not torch.cuda.is_available():
+        return 0.0, 0.0
+    allocated = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+    reserved = torch.cuda.max_memory_reserved(device) / (1024 ** 2)
+    return allocated, reserved
+
+
 def _build_input(
     input_shape: torch.Size,
     device: torch.device,
@@ -241,12 +256,13 @@ def benchmark_inference(
     batch_size: int,
     warmup_iters: int,
     num_iters: int,
-) -> float:
+) -> Tuple[float, float, float]:
     model = model_factory().to(device)
     model.eval()
     dummy_input = _build_input(input_shape, device, config.precision)
 
     _synchronize_cuda()
+    _reset_peak_memory(device)
     with tensor_core_settings(config.tensor_core):
         with torch.no_grad():
             for _ in range(warmup_iters):
@@ -264,7 +280,8 @@ def benchmark_inference(
                 _synchronize_cuda()
                 timings.append(starter.elapsed_time(ender))
     avg_ms = statistics.mean(timings)
-    return avg_ms
+    allocated_mb, reserved_mb = _peak_memory_in_mb(device)
+    return avg_ms, allocated_mb, reserved_mb
 
 
 def benchmark_training(
@@ -279,7 +296,7 @@ def benchmark_training(
     lr: float,
     momentum: float,
     weight_decay: float,
-) -> float:
+) -> Tuple[float, float, float]:
     model = model_factory().to(device)
     model.train()
     criterion = nn.CrossEntropyLoss().to(device)
@@ -292,6 +309,7 @@ def benchmark_training(
     targets = torch.randint(0, num_classes, (batch_size,), device=device)
 
     _synchronize_cuda()
+    _reset_peak_memory(device)
     with tensor_core_settings(config.tensor_core):
         for _ in range(warmup_iters):
             optimizer.zero_grad(set_to_none=True)
@@ -321,12 +339,13 @@ def benchmark_training(
                 scaler.update()
             else:
                 loss.backward()
-                optimizer.step()
+            optimizer.step()
             ender.record()
             _synchronize_cuda()
             timings.append(starter.elapsed_time(ender))
     avg_ms = statistics.mean(timings)
-    return avg_ms
+    allocated_mb, reserved_mb = _peak_memory_in_mb(device)
+    return avg_ms, allocated_mb, reserved_mb
 
 
 def run_benchmarks(args: argparse.Namespace) -> List[BenchmarkResult]:
@@ -363,7 +382,7 @@ def run_benchmarks(args: argparse.Namespace) -> List[BenchmarkResult]:
 
         for experiment in experiment_matrix:
             if "inference" in args.phases:
-                latency_ms = benchmark_inference(
+                latency_ms, allocated_mb, reserved_mb = benchmark_inference(
                     model_factory=factory,
                     device=device,
                     input_shape=input_shape,
@@ -384,11 +403,13 @@ def run_benchmarks(args: argparse.Namespace) -> List[BenchmarkResult]:
                         latency_ms=latency_ms,
                         throughput=throughput,
                         iters=num_iters,
+                        max_memory_allocated_mb=allocated_mb,
+                        max_memory_reserved_mb=reserved_mb,
                     )
                 )
 
             if "training" in args.phases:
-                latency_ms = benchmark_training(
+                latency_ms, allocated_mb, reserved_mb = benchmark_training(
                     model_factory=factory,
                     device=device,
                     input_shape=input_shape,
@@ -413,6 +434,8 @@ def run_benchmarks(args: argparse.Namespace) -> List[BenchmarkResult]:
                         latency_ms=latency_ms,
                         throughput=throughput,
                         iters=num_iters,
+                        max_memory_allocated_mb=allocated_mb,
+                        max_memory_reserved_mb=reserved_mb,
                     )
                 )
 
@@ -435,18 +458,15 @@ def dump_json(results: List[BenchmarkResult], path: str) -> None:
         json.dump(serialisable, fh, indent=2)
 
 
-def print_summary(results: List[BenchmarkResult]) -> None:
-    if not results:
-        print("No results to display.")
-        return
-
+def _emit_table(results: List[BenchmarkResult]) -> None:
     headers = (
         "Model",
-        "Phase",
         "Config",
         "Batch",
         "Latency (ms)",
         "Throughput (samples/s)",
+        "Mem Alloc (MB)",
+        "Mem Reserved (MB)",
         "Iterations",
     )
     col_widths = [max(len(h), 12) for h in headers]
@@ -454,11 +474,12 @@ def print_summary(results: List[BenchmarkResult]) -> None:
     for res in results:
         row = [
             res.model,
-            res.phase,
             res.config_label,
             str(res.batch_size),
             f"{res.latency_ms:.2f}",
             f"{res.throughput:.2f}",
+            f"{res.max_memory_allocated_mb:.2f}",
+            f"{res.max_memory_reserved_mb:.2f}",
             str(res.iters),
         ]
         rows.append(row)
@@ -472,6 +493,23 @@ def print_summary(results: List[BenchmarkResult]) -> None:
     print("-" * (sum(col_widths) + len(col_widths) - 1))
     for row in rows:
         print(format_row(row))
+
+
+def print_summary(results: List[BenchmarkResult]) -> None:
+    if not results:
+        print("No results to display.")
+        return
+
+    printed = False
+    for phase in ("inference", "training"):
+        phase_results = [res for res in results if res.phase == phase]
+        if not phase_results:
+            continue
+        if printed:
+            print()
+        print(f"{phase.capitalize()} Results")
+        _emit_table(phase_results)
+        printed = True
 
 
 def main() -> None:

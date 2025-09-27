@@ -6,7 +6,7 @@ Utility for comparing CUDA and Tensor Core performance across different numeric 
 - Benchmarks both inference and single-step training workloads.
 - Sweeps FP32, FP16, and BF16 precision modes.
 - Compares runs with Tensor Core acceleration toggled on/off (via TF32 backend flags for FP32).
-- Reports latency and throughput, with optional JSON export.
+- Reports latency, throughput, and peak GPU memory usage, with optional JSON export.
 
 ## Prerequisites
 - Python 3.9+ with CUDA-enabled PyTorch and torchvision installed.
